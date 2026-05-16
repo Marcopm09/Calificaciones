@@ -457,3 +457,7 @@ Proyecto académico / de gestión de calificaciones. Ajusta esta sección si añ
 
 ### Exportación a Excel
 <img src="./assets/images/11.png" width="900"/>
+
+
+- Marco Gabriel Perez Montiel
+- Grisel Ivonne Zarate Angeles
