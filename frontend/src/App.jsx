@@ -1,11 +1,217 @@
-import { useState, useRef, useCallback } from "react";
+import { useState, useRef, useCallback, useMemo } from "react";
+import { exportGlobalExcel, exportSubjectParcialExcel, exportSubjectFinalExcel } from "./excelExport";
 
-const API = import.meta?.env?.VITE_API_BASE || "http://localhost:4000";
+const API = import.meta?.env?.VITE_API_BASE ?? "";
 const WEIGHTS = { 1: 30, 2: 30, 3: 40 };
 const TAB_COLORS = ["#6366f1","#ec4899","#f59e0b","#06b6d4","#10b981","#f97316","#8b5cf6","#14b8a6"];
+const RECURSADOR_COLOR = "#fb923c";
 
 const gradeColor = g => g >= 9 ? "#22c55e" : g >= 8 ? "#84cc16" : g >= 7 ? "#eab308" : "#ef4444";
 const gradeLabel = g => g >= 9 ? "Sobresaliente" : g >= 8 ? "Notable" : g >= 7 ? "Suficiente" : "No Acreditado";
+
+// ── Local stat calculators (mirror of ms-stats/index.js) ──────────────────────
+// Replica la lógica del backend para poder recalcular en tiempo real cuando se
+// mueven alumnos a recursadores, sin tener que hacer un round-trip al gateway.
+function calcStatsLocal(students, groupAverages = null) {
+  const total = students.length;
+  const approved = students.filter(s => s.promedio >= 7);
+  const failed = students.filter(s => s.promedio < 7);
+  const avg = total > 0
+    ? parseFloat((students.reduce((a,s) => a + s.promedio, 0) / total).toFixed(2))
+    : 0;
+  const distribution = {
+    'NA (0-6.9)':           students.filter(s => s.promedio < 7).length,
+    'Suficiente (7-7.9)':   students.filter(s => s.promedio >= 7 && s.promedio < 8).length,
+    'Bien (8-8.9)':         students.filter(s => s.promedio >= 8 && s.promedio < 9).length,
+    'Sobresaliente (9-10)': students.filter(s => s.promedio >= 9).length,
+  };
+  return {
+    total,
+    approved: { count: approved.length, percentage: parseFloat(total > 0 ? ((approved.length/total)*100).toFixed(1) : '0.0'), students: approved },
+    failed:   { count: failed.length,   percentage: parseFloat(total > 0 ? ((failed.length/total)*100).toFixed(1) : '0.0'),   students: failed },
+    averageGrade: avg,
+    distribution,
+    groupAverages,
+    passingGrade: 7.0,
+  };
+}
+
+function calcFinalLocal(parcials) {
+  const parcialsAvailable = Object.keys(parcials).map(Number).sort();
+  if (parcialsAvailable.length === 0) {
+    return { finalStudents: [], finalStats: null, atRisk: [], hasFinalForAll: false, parcialsLoaded: [] };
+  }
+  const studentMap = {};
+  for (const num of parcialsAvailable) {
+    for (const s of parcials[num].students) {
+      if (!studentMap[s.cuenta]) studentMap[s.cuenta] = { cuenta: s.cuenta, nombre: s.nombre, parciales: {} };
+      studentMap[s.cuenta].parciales[num] = s.promedio;
+    }
+  }
+  const hasFinalForAll = parcialsAvailable.length === 3;
+
+  const atRisk = [];
+  if (parcialsAvailable.length >= 2) {
+    for (const s of Object.values(studentMap)) {
+      const p1 = s.parciales[1] ?? null;
+      const p2 = s.parciales[2] ?? null;
+      const p3 = s.parciales[3] ?? null;
+      let projected, current;
+      if (p1!=null && p2!=null && p3!=null) { projected = p1*0.30+p2*0.30+p3*0.40; current = projected; }
+      else if (p1!=null && p2!=null)         { projected = p1*0.30+p2*0.30+10*0.40; current = p1*0.30+p2*0.30; }
+      else if (p1!=null)                     { projected = p1*0.30+10*0.30+10*0.40; current = p1*0.30; }
+      else continue;
+
+      if (projected < 7) {
+        atRisk.push({ cuenta:s.cuenta, nombre:s.nombre, parcial1:p1, parcial2:p2, parcial3:p3,
+          currentWeighted: parseFloat(current.toFixed(2)), bestCaseProjected: parseFloat(projected.toFixed(2)), canStillPass: false });
+      } else if (current < 7 && parcialsAvailable.length < 3) {
+        atRisk.push({ cuenta:s.cuenta, nombre:s.nombre, parcial1:p1, parcial2:p2, parcial3:p3,
+          currentWeighted: parseFloat(current.toFixed(2)), bestCaseProjected: parseFloat(projected.toFixed(2)), canStillPass: true });
+      }
+    }
+  }
+
+  const finalStudents = Object.values(studentMap).map(s => {
+    const hasFinal = hasFinalForAll && [1,2,3].every(n => s.parciales[n] != null);
+    const finalGrade = hasFinal
+      ? parseFloat((s.parciales[1]*0.30 + s.parciales[2]*0.30 + s.parciales[3]*0.40).toFixed(2))
+      : null;
+    return {
+      cuenta: s.cuenta, nombre: s.nombre,
+      parcial1: s.parciales[1] ?? null,
+      parcial2: s.parciales[2] ?? null,
+      parcial3: s.parciales[3] ?? null,
+      promedio: finalGrade ?? (s.parciales[parcialsAvailable[parcialsAvailable.length-1]] ?? 0),
+      finalGrade, hasFinal,
+    };
+  });
+
+  let finalStats = null;
+  if (hasFinalForAll) {
+    const studentsWithFinal = finalStudents.filter(s => s.hasFinal).map(s => ({ ...s, promedio: s.finalGrade }));
+    finalStats = calcStatsLocal(studentsWithFinal);
+    finalStats.students = finalStudents;
+  }
+  return { finalStudents, finalStats, atRisk, hasFinalForAll, parcialsLoaded: parcialsAvailable };
+}
+
+// ── Recursador chip ────────────────────────────────────────────────────────────
+function RecursadorChip({ active, onClick }) {
+  return (
+    <button
+      onClick={(e) => { e.stopPropagation(); onClick(); }}
+      title={active ? "Quitar de recursadores" : "Marcar como recursador"}
+      style={{
+        background: active ? "rgba(249,115,22,0.15)" : "rgba(255,255,255,0.04)",
+        color: active ? RECURSADOR_COLOR : "#64748b",
+        border: `1px solid ${active ? "rgba(249,115,22,0.45)" : "rgba(255,255,255,0.1)"}`,
+        borderRadius: 99, padding: "4px 11px",
+        fontSize: 10, fontWeight: 700, letterSpacing: 1, textTransform: "uppercase",
+        fontFamily: "'DM Mono',monospace", cursor: "pointer",
+        transition: "all 0.15s", whiteSpace: "nowrap",
+      }}
+      onMouseEnter={e => { if (!active) e.currentTarget.style.background = "rgba(249,115,22,0.08)"; }}
+      onMouseLeave={e => { if (!active) e.currentTarget.style.background = "rgba(255,255,255,0.04)"; }}
+    >
+      {active ? "✓ Recursador" : "+ Recursar"}
+    </button>
+  );
+}
+
+function MiniStat({ label, value, sub, color }) {
+  return (
+    <div style={{ textAlign:"center" }}>
+      <div style={{ color:"#475569", fontSize:9, fontFamily:"'DM Mono',monospace", letterSpacing:1, textTransform:"uppercase", marginBottom:2 }}>{label}</div>
+      <div style={{ color, fontFamily:"'Syne',sans-serif", fontWeight:800, fontSize:20, lineHeight:1 }}>{value}</div>
+      {sub && <div style={{ color:"#475569", fontSize:10, marginTop:2 }}>{sub}</div>}
+    </div>
+  );
+}
+
+// ── Recursadores panel (mini-table with own stats) ────────────────────────────
+function RecursadoresPanel({ recursando, mode, onToggle }) {
+  if (recursando.length === 0) return null;
+  // For "final" mode the row's grade comes from finalGrade (or last parcial fallback handled by caller).
+  const stats = calcStatsLocal(recursando.map(s => ({ ...s, promedio: s.promedio })));
+
+  const headers = mode === "parcial"
+    ? ["Cuenta","Nombre","Hetero","Coev.","Auto.","Final Parcial","Estado"]
+    : ["Cuenta","Nombre","Parcial 1","Parcial 2","Parcial 3","Final","Estado"];
+
+  return (
+    <div style={{ marginTop:24, background:"rgba(249,115,22,0.04)", border:"1px solid rgba(249,115,22,0.22)", borderRadius:14, overflow:"hidden" }}>
+      <div style={{ padding:"16px 22px", borderBottom:"1px solid rgba(249,115,22,0.18)", display:"flex", alignItems:"center", justifyContent:"space-between", flexWrap:"wrap", gap:16 }}>
+        <div style={{ display:"flex", alignItems:"center", gap:12 }}>
+          <div style={{ fontSize:22 }}>🔁</div>
+          <div>
+            <div style={{ fontFamily:"'Syne',sans-serif", fontWeight:700, fontSize:15, color:RECURSADOR_COLOR, display:"flex", alignItems:"center", gap:8 }}>
+              Recursadores
+              <span style={{ background:"rgba(249,115,22,0.2)", color:RECURSADOR_COLOR, borderRadius:99, padding:"1px 9px", fontSize:11, fontFamily:"'DM Mono',monospace" }}>{recursando.length}</span>
+            </div>
+            <div style={{ color:"#64748b", fontSize:11, marginTop:2 }}>No cuentan en las estadísticas del grupo</div>
+          </div>
+        </div>
+        <div style={{ display:"flex", gap:26, alignItems:"center" }}>
+          <MiniStat label="Aprobados" value={stats.approved.count} sub={`${stats.approved.percentage}%`} color="#4ade80"/>
+          <MiniStat label="Reprobados" value={stats.failed.count} sub={`${stats.failed.percentage}%`} color="#f87171"/>
+          <MiniStat label="Promedio" value={stats.averageGrade.toFixed(1)} sub={gradeLabel(stats.averageGrade)} color="#fbbf24"/>
+        </div>
+      </div>
+      <div style={{ overflowX:"auto" }}>
+        <table style={{ width:"100%", borderCollapse:"collapse" }}>
+          <thead>
+            <tr style={{ borderBottom:"1px solid rgba(249,115,22,0.15)" }}>
+              {headers.map(h => (
+                <th key={h} style={{ padding:"10px 14px", textAlign:["Cuenta","Nombre"].includes(h)?"left":"center", color:"#94a3b8", fontSize:10, fontFamily:"'DM Mono',monospace", letterSpacing:1, fontWeight:500, textTransform:"uppercase", whiteSpace:"pre-line" }}>{h}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {recursando.map(s => {
+              const grade = mode === "final" ? (s.finalGrade ?? s.promedio) : s.promedio;
+              const passed = grade >= 7;
+              return (
+                <tr key={s.cuenta} style={{ borderBottom:"1px solid rgba(249,115,22,0.08)" }}>
+                  <td style={{ padding:"11px 14px", color:"#94a3b8", fontFamily:"'DM Mono',monospace", fontSize:11 }}>{s.cuenta}</td>
+                  <td style={{ padding:"11px 14px", color:"#e2e8f0", fontWeight:600 }}>
+                    <div style={{ display:"flex", alignItems:"center", gap:10, flexWrap:"wrap" }}>
+                      <span>{s.nombre}</span>
+                      <RecursadorChip active={true} onClick={() => onToggle(s.cuenta)} />
+                    </div>
+                  </td>
+                  {mode === "parcial"
+                    ? ["heteroevaluacion","coevaluacion","autoevaluacion"].map(k => (
+                        <td key={k} style={{ padding:"11px 14px", textAlign:"center", color:s[k]!=null?gradeColor(s[k]):"#475569", fontFamily:"'DM Mono',monospace" }}>
+                          {s[k]!=null?s[k].toFixed(1):"—"}
+                        </td>
+                      ))
+                    : [s.parcial1, s.parcial2, s.parcial3].map((p, pi) => (
+                        <td key={pi} style={{ padding:"11px 14px", textAlign:"center", color:p!=null?gradeColor(p):"#334155", fontFamily:"'DM Mono',monospace" }}>
+                          {p!=null?p.toFixed(1):"—"}
+                        </td>
+                      ))}
+                  <td style={{ padding:"11px 14px", textAlign:"center" }}>
+                    {grade != null
+                      ? <span style={{ background:`${gradeColor(grade)}22`, color:gradeColor(grade), border:`1px solid ${gradeColor(grade)}55`, borderRadius:7, padding:"3px 10px", fontFamily:"'DM Mono',monospace", fontWeight:700, fontSize:13 }}>{grade.toFixed(mode === "final" ? 2 : 1)}</span>
+                      : <span style={{ color:"#334155", fontFamily:"'DM Mono',monospace" }}>—</span>}
+                  </td>
+                  <td style={{ padding:"11px 14px", textAlign:"center" }}>
+                    {grade != null
+                      ? <span style={{ background:passed?"#22c55e18":"#ef444418", color:passed?"#4ade80":"#f87171", border:`1px solid ${passed?"#22c55e44":"#ef444444"}`, borderRadius:99, padding:"3px 10px", fontSize:10, fontWeight:700, letterSpacing:1, textTransform:"uppercase", fontFamily:"'DM Mono',monospace" }}>
+                          {passed?gradeLabel(grade):"No Acreditado"}
+                        </span>
+                      : <span style={{ color:"#334155", fontSize:11 }}>Pendiente</span>}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 function StatCard({ label, value, sub, accent, icon }) {
@@ -76,7 +282,7 @@ function GroupAverageBanner({ ga }) {
 }
 
 // ── Student table for a single parcial ────────────────────────────────────────
-function ParcialTable({ students, stats }) {
+function ParcialTable({ students, stats, recursando = [], onToggleRecursador }) {
   const [filter, setFilter] = useState("todos");
   const [search, setSearch] = useState("");
   const distColors = ["#ef4444","#f97316","#eab308","#84cc16","#22c55e"];
@@ -144,7 +350,12 @@ function ParcialTable({ students, stats }) {
                       onMouseLeave={e=>e.currentTarget.style.background="transparent"}>
                       <td style={{ padding:"11px 14px", color:"#475569", fontFamily:"'DM Mono',monospace", fontSize:12 }}>{i+1}</td>
                       <td style={{ padding:"11px 14px", color:"#64748b", fontFamily:"'DM Mono',monospace", fontSize:11 }}>{s.cuenta}</td>
-                      <td style={{ padding:"11px 14px", color:"#e2e8f0", fontWeight:600 }}>{s.nombre}</td>
+                      <td style={{ padding:"11px 14px", color:"#e2e8f0", fontWeight:600 }}>
+                        <div style={{ display:"flex", alignItems:"center", gap:10, flexWrap:"wrap" }}>
+                          <span>{s.nombre}</span>
+                          <RecursadorChip active={false} onClick={() => onToggleRecursador?.(s.cuenta)} />
+                        </div>
+                      </td>
                       {["heteroevaluacion","coevaluacion","autoevaluacion"].map(k=>(
                         <td key={k} style={{ padding:"11px 14px", textAlign:"center", color:s[k]!=null?gradeColor(s[k]):"#475569", fontFamily:"'DM Mono',monospace" }}>
                           {s[k]!=null?s[k].toFixed(1):"—"}
@@ -166,14 +377,17 @@ function ParcialTable({ students, stats }) {
         </div>
         <div style={{ padding:"12px 20px", borderTop:"1px solid rgba(255,255,255,0.05)", color:"#475569", fontSize:11, fontFamily:"'DM Mono',monospace" }}>
           Mostrando {filtered.length} de {stats.total} · Mínimo aprobatorio: 7.0
+          {recursando.length > 0 && <span style={{ marginLeft:12, color:RECURSADOR_COLOR }}>· {recursando.length} recursador(es) excluido(s) del cálculo grupal</span>}
         </div>
       </div>
+
+      <RecursadoresPanel recursando={recursando} mode="parcial" onToggle={onToggleRecursador}/>
     </div>
   );
 }
 
 // ── Final grades table (3 parcials combined) ───────────────────────────────────
-function FinalTable({ finalStudents, finalStats }) {
+function FinalTable({ finalStudents, finalStats, recursandoFinal = [], onToggleRecursador }) {
   const [filter, setFilter] = useState("todos");
   const [search, setSearch] = useState("");
   const distColors = ["#ef4444","#f97316","#eab308","#84cc16","#22c55e"];
@@ -247,7 +461,12 @@ function FinalTable({ finalStudents, finalStats }) {
                       onMouseLeave={e=>e.currentTarget.style.background="transparent"}>
                       <td style={{ padding:"11px 14px", color:"#475569", fontFamily:"'DM Mono',monospace", fontSize:12 }}>{i+1}</td>
                       <td style={{ padding:"11px 14px", color:"#64748b", fontFamily:"'DM Mono',monospace", fontSize:11 }}>{s.cuenta}</td>
-                      <td style={{ padding:"11px 14px", color:"#e2e8f0", fontWeight:600 }}>{s.nombre}</td>
+                      <td style={{ padding:"11px 14px", color:"#e2e8f0", fontWeight:600 }}>
+                        <div style={{ display:"flex", alignItems:"center", gap:10, flexWrap:"wrap" }}>
+                          <span>{s.nombre}</span>
+                          <RecursadorChip active={false} onClick={() => onToggleRecursador?.(s.cuenta)} />
+                        </div>
+                      </td>
                       {[s.parcial1, s.parcial2, s.parcial3].map((p,pi)=>(
                         <td key={pi} style={{ padding:"11px 14px", textAlign:"center", color:p!=null?gradeColor(p):"#334155", fontFamily:"'DM Mono',monospace" }}>
                           {p!=null?p.toFixed(1):"—"}
@@ -271,84 +490,14 @@ function FinalTable({ finalStudents, finalStats }) {
             </tbody>
           </table>
         </div>
+        {recursandoFinal.length > 0 && (
+          <div style={{ padding:"10px 20px", borderTop:"1px solid rgba(255,255,255,0.05)", color:RECURSADOR_COLOR, fontSize:11, fontFamily:"'DM Mono',monospace" }}>
+            {recursandoFinal.length} recursador(es) excluido(s) del cálculo final grupal
+          </div>
+        )}
       </div>
-    </div>
-  );
-}
 
-function FinalGradesTable({ finalStudents }) {
-  const [filter, setFilter] = useState("todos");
-  const [search, setSearch] = useState("");
-
-  const filtered = finalStudents.filter(s => {
-    const grade = (s.finalGrade ?? s.projectedFinal ?? s.promedio) ?? null;
-    const m = s.nombre.toLowerCase().includes(search.toLowerCase()) || s.cuenta.includes(search);
-    if (filter === "aprobados") return m && grade != null && grade >= 7;
-    if (filter === "reprobados") return m && grade != null && grade < 7;
-    return m;
-  });
-
-  return (
-    <div style={{ background:"rgba(255,255,255,0.02)", border:"1px solid rgba(255,255,255,0.07)", borderRadius:14, overflow:"hidden" }}>
-      <div style={{ padding:"16px 20px", borderBottom:"1px solid rgba(255,255,255,0.06)", display:"flex", gap:10, flexWrap:"wrap", alignItems:"center", justifyContent:"space-between" }}>
-        <div style={{ fontFamily:"'Syne',sans-serif", fontWeight:700, fontSize:15 }}>Promedio final por alumno</div>
-        <div style={{ display:"flex", gap:8, flexWrap:"wrap" }}>
-          <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Buscar…"
-            style={{ background:"rgba(255,255,255,0.06)", border:"1px solid rgba(255,255,255,0.1)", borderRadius:8, padding:"7px 12px", color:"#e2e8f0", fontSize:13, width:180, outline:"none" }}/>
-          {["todos","aprobados","reprobados"].map(f=>(
-            <button key={f} onClick={()=>setFilter(f)} style={{ background:filter===f?"rgba(99,102,241,0.3)":"rgba(255,255,255,0.05)", border:`1px solid ${filter===f?"#6366f1":"rgba(255,255,255,0.1)"}`, color:filter===f?"#a5b4fc":"#94a3b8", borderRadius:8, padding:"7px 14px", cursor:"pointer", fontSize:12, fontWeight:600, textTransform:"capitalize" }}>
-              {f}
-            </button>
-          ))}
-        </div>
-      </div>
-      <div style={{ overflowX:"auto" }}>
-        <table style={{ width:"100%", borderCollapse:"collapse" }}>
-          <thead>
-            <tr style={{ borderBottom:"1px solid rgba(255,255,255,0.08)" }}>
-              {["#","Cuenta","Nombre","P1","P2","P3","Final/Proyección","Estado"].map(h=>(
-                <th key={h} style={{ padding:"10px 14px", textAlign:["#","Cuenta","Nombre"].includes(h)?"left":"center", color:"#475569", fontSize:10, fontFamily:"'DM Mono',monospace", letterSpacing:1, fontWeight:500, textTransform:"uppercase" }}>{h}</th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {filtered.length===0
-              ? <tr><td colSpan={8} style={{ padding:32, textAlign:"center", color:"#475569" }}>Sin resultados</td></tr>
-              : filtered.map((s,i)=>{
-                const grade = (s.finalGrade ?? s.projectedFinal ?? s.promedio) ?? null;
-                const passed = grade != null ? grade >= 7 : false;
-                return (
-                  <tr key={s.cuenta+i} style={{ borderBottom:"1px solid rgba(255,255,255,0.04)" }}
-                    onMouseEnter={e=>e.currentTarget.style.background="rgba(255,255,255,0.03)"}
-                    onMouseLeave={e=>e.currentTarget.style.background="transparent"}>
-                    <td style={{ padding:"11px 14px", color:"#475569", fontFamily:"'DM Mono',monospace", fontSize:12 }}>{i+1}</td>
-                    <td style={{ padding:"11px 14px", color:"#64748b", fontFamily:"'DM Mono',monospace", fontSize:11 }}>{s.cuenta}</td>
-                    <td style={{ padding:"11px 14px", color:"#e2e8f0", fontWeight:600 }}>{s.nombre}</td>
-                    {[s.parcial1, s.parcial2, s.parcial3].map((p,pi)=>(
-                      <td key={pi} style={{ padding:"11px 14px", textAlign:"center", color:p!=null?gradeColor(p):"#334155", fontFamily:"'DM Mono',monospace" }}>
-                        {p!=null?p.toFixed(1):"—"}
-                      </td>
-                    ))}
-                    <td style={{ padding:"11px 14px", textAlign:"center" }}>
-                      {grade!=null
-                        ? <span style={{ background:`${gradeColor(grade)}22`, color:gradeColor(grade), border:`1px solid ${gradeColor(grade)}55`, borderRadius:7, padding:"3px 10px", fontFamily:"'DM Mono',monospace", fontWeight:800, fontSize:14 }}>
-                            {grade.toFixed(2)}
-                          </span>
-                        : <span style={{ color:"#334155", fontFamily:"'DM Mono',monospace" }}>—</span>}
-                    </td>
-                    <td style={{ padding:"11px 14px", textAlign:"center" }}>
-                      {grade!=null
-                        ? <span style={{ background:passed?"#22c55e18":"#ef444418", color:passed?"#4ade80":"#f87171", border:`1px solid ${passed?"#22c55e44":"#ef444444"}`, borderRadius:99, padding:"3px 10px", fontSize:10, fontWeight:700, letterSpacing:1, textTransform:"uppercase", fontFamily:"'DM Mono',monospace" }}>
-                            {passed?gradeLabel(grade):"No Acreditado"}
-                          </span>
-                        : <span style={{ color:"#334155", fontSize:11 }}>Pendiente</span>}
-                    </td>
-                  </tr>
-                );
-              })}
-          </tbody>
-        </table>
-      </div>
+      <RecursadoresPanel recursando={recursandoFinal} mode="final" onToggle={onToggleRecursador}/>
     </div>
   );
 }
@@ -429,15 +578,9 @@ function AtRiskPanel({ atRisk }) {
                     </div>
                   ))}
                   <div style={{ textAlign:"center", borderLeft:"1px solid rgba(255,255,255,0.08)", paddingLeft:16 }}>
-                    <div style={{ color:"#475569", fontSize:9, fontFamily:"'DM Mono',monospace", letterSpacing:1 }}>PROYECCIÓN SACANDO 10</div>
+                    <div style={{ color:"#475569", fontSize:9, fontFamily:"'DM Mono',monospace", letterSpacing:1 }}>PROYECCIÓN</div>
                     <div style={{ color:"#fbbf24", fontFamily:"'DM Mono',monospace", fontWeight:800, fontSize:14 }}>{s.bestCaseProjected.toFixed(2)}</div>
                   </div>
-                  {s.requiredParcial3 != null && (
-                    <div style={{ textAlign:"center", borderLeft:"1px solid rgba(255,255,255,0.08)", paddingLeft:16 }}>
-                      <div style={{ color:"#475569", fontSize:9, fontFamily:"'DM Mono',monospace", letterSpacing:1 }}>CALIFICACION MINIMA EN P3</div>
-                      <div style={{ color:"#e2e8f0", fontFamily:"'DM Mono',monospace", fontWeight:900, fontSize:14 }}>{Math.min(10, Math.max(0, s.requiredParcial3)).toFixed(2)}</div>
-                    </div>
-                  )}
                 </div>
               </div>
             ))}
@@ -448,19 +591,17 @@ function AtRiskPanel({ atRisk }) {
   );
 }
 
-function SubjectDashboard({ subject }) {
+function SubjectDashboard({ subject, onToggleRecursador }) {
   const parcials = subject.parcials || {};
   const loadedParcials = Object.keys(parcials).map(Number).sort();
   const hasFinal = subject.finalData && subject.finalData.hasFinalForAll;
-  const hasProjectedFinal = !!(subject.finalData && subject.finalData.finalStudents && loadedParcials.length >= 2);
   const atRisk = subject.finalData?.atRisk || [];
-  // Only show "risk" while the final grade isn't available yet
-  const showAtRisk = loadedParcials.length >= 2 && !hasFinal;
+  const showAtRisk = loadedParcials.length >= 2;
 
   const [subTab, setSubTab] = useState(loadedParcials[0] ?? null);
 
   // Valid tabs are the loaded parcial numbers + "final" if available
-  const validTabs = [...loadedParcials, ...((hasFinal || hasProjectedFinal) ? ["final"] : [])];
+  const validTabs = [...loadedParcials, ...(hasFinal ? ["final"] : [])];
   const currentTab = validTabs.includes(subTab) ? subTab : (validTabs[0] ?? null);
 
   const subTabStyle = (key, color="#6366f1") => {
@@ -489,39 +630,73 @@ function SubjectDashboard({ subject }) {
         </div>
       )}
 
-      {/* Sub tab bar */}
-      <div style={{ display:"flex", gap:4, borderBottom:"1px solid rgba(255,255,255,0.07)", marginBottom:24, overflowX:"auto" }}>
-        {[1,2,3].map(n => {
-          const loaded = !!parcials[n];
-          return (
-            <button key={n} onClick={()=>loaded&&setSubTab(n)} style={{ ...subTabStyle(n, ["#6366f1","#ec4899","#f59e0b"][n-1]), opacity:loaded?1:0.3, cursor:loaded?"pointer":"default" }}>
-              {loaded ? `✅ Parcial ${n}` : `⏳ Parcial ${n}`}
-              <span style={{ marginLeft:6, fontSize:10, color:currentTab===n?"#a5b4fc":"#334155", fontFamily:"'DM Mono',monospace" }}>
-                {[30,30,40][n-1]}%
-              </span>
+      {/* Sub tab bar + Excel */}
+      <div style={{ display:"flex", alignItems:"flex-end", justifyContent:"space-between", gap:16, marginBottom:24, flexWrap:"wrap" }}>
+        <div style={{ display:"flex", gap:4, borderBottom:"1px solid rgba(255,255,255,0.07)", overflowX:"auto", flex:1, minWidth:0 }}>
+          {[1,2,3].map(n => {
+            const loaded = !!parcials[n];
+            return (
+              <button key={n} onClick={()=>loaded&&setSubTab(n)} style={{ ...subTabStyle(n, ["#6366f1","#ec4899","#f59e0b"][n-1]), opacity:loaded?1:0.3, cursor:loaded?"pointer":"default" }}>
+                {loaded ? `✅ Parcial ${n}` : `⏳ Parcial ${n}`}
+                <span style={{ marginLeft:6, fontSize:10, color:currentTab===n?"#a5b4fc":"#334155", fontFamily:"'DM Mono',monospace" }}>
+                  {[30,30,40][n-1]}%
+                </span>
+              </button>
+            );
+          })}
+          {hasFinal && (
+            <button onClick={()=>setSubTab("final")} style={subTabStyle("final","#8b5cf6")}>
+              🎓 Calificaciones Finales
             </button>
-          );
-        })}
-        {(hasFinal || hasProjectedFinal) && (
-          <button onClick={()=>setSubTab("final")} style={subTabStyle("final","#8b5cf6")}>
-            🎓 Calificaciones Finales
+          )}
+          {loadedParcials.length > 0 && !hasFinal && (
+            <div style={{ display:"flex", alignItems:"center", padding:"0 16px", color:"#334155", fontSize:12, fontFamily:"'DM Mono',monospace" }}>
+              Faltan {3 - loadedParcials.length} parcial(es) para el final
+            </div>
+          )}
+        </div>
+        {currentTab != null && (
+          <button
+            type="button"
+            onClick={() => {
+              if (currentTab === "final") exportSubjectFinalExcel(subject);
+              else exportSubjectParcialExcel(subject, currentTab);
+            }}
+            style={{
+              background:"rgba(99,102,241,0.2)",
+              border:"1px solid rgba(99,102,241,0.45)",
+              color:"#a5b4fc",
+              borderRadius:10,
+              padding:"10px 16px",
+              cursor:"pointer",
+              fontFamily:"'DM Sans',sans-serif",
+              fontWeight:700,
+              fontSize:13,
+              whiteSpace:"nowrap",
+              flexShrink:0,
+            }}
+          >
+            📥 Excel — {currentTab === "final" ? "calificación final" : `parcial ${currentTab}`}
           </button>
-        )}
-        {loadedParcials.length > 0 && !hasFinal && (
-          <div style={{ display:"flex", alignItems:"center", padding:"0 16px", color:"#334155", fontSize:12, fontFamily:"'DM Mono',monospace" }}>
-            Faltan {3 - loadedParcials.length} parcial(es) para el final
-          </div>
         )}
       </div>
 
       {/* Content */}
       {currentTab !== "final" && parcials[currentTab] && (
-        <ParcialTable students={parcials[currentTab].students} stats={parcials[currentTab].stats} />
+        <ParcialTable
+          students={parcials[currentTab].students}
+          stats={parcials[currentTab].stats}
+          recursando={parcials[currentTab].recursando || []}
+          onToggleRecursador={onToggleRecursador}
+        />
       )}
-      {currentTab === "final" && (hasFinal || hasProjectedFinal) && (
-        hasFinal
-          ? <FinalTable finalStudents={subject.finalData.finalStudents} finalStats={subject.finalData.finalStats} />
-          : <FinalGradesTable finalStudents={subject.finalData.finalStudents} />
+      {currentTab === "final" && hasFinal && (
+        <FinalTable
+          finalStudents={subject.finalData.finalStudents}
+          finalStats={subject.finalData.finalStats}
+          recursandoFinal={subject.finalData.recursandoFinal || []}
+          onToggleRecursador={onToggleRecursador}
+        />
       )}
       {!currentTab && (
         <div style={{ textAlign:"center", padding:60, color:"#475569" }}>Sube el primer parcial de esta materia</div>
@@ -534,13 +709,11 @@ function SubjectDashboard({ subject }) {
 function GlobalSummary({ subjects }) {
   const allLoaded = subjects.filter(s => s.finalData?.hasFinalForAll);
 
-  // Count unique students by cuenta across all subjects (first parcial available)
+  // Count unique students by cuenta across all subjects.
+  // Includes regulares + recursadores; deduped by cuenta across materias.
   const uniqueCuentas = new Set();
   for (const s of subjects) {
-    const loaded = Object.keys(s.parcials||{}).map(Number).sort();
-    if (loaded.length === 0) continue;
-    const students = s.parcials[loaded[0]]?.students || [];
-    for (const st of students) uniqueCuentas.add(st.cuenta);
+    for (const c of s.allCuentas || []) uniqueCuentas.add(c);
   }
   const totalAlumnos = uniqueCuentas.size;
 
@@ -562,11 +735,29 @@ function GlobalSummary({ subjects }) {
   }
   const globalAtRisk = [...allAtRisk.values()];
 
+  const excelBtn = {
+    background: "rgba(99,102,241,0.2)",
+    border: "1px solid rgba(99,102,241,0.45)",
+    color: "#a5b4fc",
+    borderRadius: 10,
+    padding: "10px 18px",
+    cursor: "pointer",
+    fontFamily: "'DM Sans',sans-serif",
+    fontWeight: 700,
+    fontSize: 13,
+    whiteSpace: "nowrap",
+  };
+
   return (
     <div>
+      <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 16 }}>
+        <button type="button" onClick={() => exportGlobalExcel(subjects)} style={excelBtn}>
+          📥 Descargar Excel (resumen global)
+        </button>
+      </div>
       <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))", gap:14, marginBottom:28 }}>
         <StatCard label="Materias" value={subjects.length} icon="📚" accent="#6366f1"/>
-        <StatCard label="Alumnos únicos" value={totalAlumnos} sub="sin duplicados entre materias" icon="👥" accent="#8b5cf6"/>
+        <StatCard label="Alumnos únicos" value={totalAlumnos} sub="regulares + recursadores · sin duplicados" icon="👥" accent="#8b5cf6"/>
         {promedioGlobal && <StatCard label="Promedio Global" value={promedioGlobal} sub={gradeLabel(parseFloat(promedioGlobal))} icon="📊" accent="#f59e0b"/>}
         {allLoaded.length > 0 && <StatCard label="Aprobados globales" value={totalAprobados} sub={`${pctAp}%`} icon="✅" accent="#22c55e"/>}
         {allLoaded.length > 0 && <StatCard label="Reprobados globales" value={totalReprobados} sub={`${pctRep}%`} icon="❌" accent="#ef4444"/>}
@@ -809,71 +1000,19 @@ export default function App() {
     }
   }, []);
 
-  const recalcFinal = async (updatedSubjects, subjectId) => {
-    const subj = updatedSubjects.find(s=>s.id===subjectId);
-    if (!subj) return updatedSubjects;
-    const loadedNums = Object.keys(subj.parcials).map(Number);
-    if (loadedNums.length === 0) return updatedSubjects;
-
-    const parcials = {};
-    for (const n of loadedNums) {
-      parcials[n] = { students: subj.parcials[n].students, group_averages: subj.parcials[n].group_averages };
-    }
-
-    try {
-      const res = await fetch(`${API}/calculate-final`, { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ parcials }) });
-      const data = await res.json();
-      return updatedSubjects.map(s => s.id===subjectId ? { ...s, finalData: data } : s);
-    } catch(e) { console.error("calculate-final error:", e); return updatedSubjects; }
-  };
-
-  const confirmAssign = async ({ subjectName, subjectId, parcialNum }) => {
-    const { students, stats, group_averages } = pendingData;
-
-    let updated = [...subjects];
-    let targetId = subjectId;
-
-    if (!subjectId) {
-      // New subject
-      targetId = Date.now().toString();
-      updated.push({ id:targetId, name:subjectName, parcials:{}, finalData:null });
-    }
-
-    // Guard: don't allow overwriting an already uploaded parcial.
-    const existingSubject = updated.find(s => s.id === targetId);
-    const alreadyLoaded = !!(existingSubject?.parcials && existingSubject.parcials[parcialNum]);
-    if (alreadyLoaded) {
-      setError(`Ese Parcial ${parcialNum} ya está cargado para "${existingSubject.name}". Elige otro parcial.`);
-      return;
-    }
-
-    // Guard: parcials 2/3 must match the group (cuentas) from Parcial 1.
-    if (existingSubject?.parcials?.[1] && (parcialNum === 2 || parcialNum === 3)) {
-      const base = existingSubject.parcials[1].students || [];
-      const baseSet = new Set(base.map(s => s.cuenta));
-      const incomingSet = new Set((students || []).map(s => s.cuenta));
-
-      const missingInIncoming = [...baseSet].filter(c => !incomingSet.has(c));
-      const extraInIncoming = [...incomingSet].filter(c => !baseSet.has(c));
-
-      if (missingInIncoming.length > 0 || extraInIncoming.length > 0) {
-        setError(
-          `Este archivo no corresponde al grupo del Parcial 1 (materia "${existingSubject.name}"). ` +
-          `Cuentas faltantes: ${missingInIncoming.length}. Cuentas extra: ${extraInIncoming.length}.`
-        );
-        return;
-      }
-    }
-
+  const confirmAssign = ({ subjectName, subjectId, parcialNum }) => {
+    const { students, group_averages } = pendingData;
     setPendingData(null);
 
-    updated = updated.map(s => s.id===targetId
-      ? { ...s, parcials: { ...s.parcials, [parcialNum]: { students, stats, group_averages } } }
-      : s
-    );
-
-    updated = await recalcFinal(updated, targetId);
-    setSubjects(updated);
+    const targetId = subjectId || Date.now().toString();
+    setSubjects(prev => {
+      const exists = prev.some(s => s.id === targetId);
+      const base = exists ? prev : [...prev, { id:targetId, name:subjectName, parcials:{}, recursadores:[] }];
+      return base.map(s => s.id===targetId
+        ? { ...s, parcials: { ...s.parcials, [parcialNum]: { students, group_averages } } }
+        : s
+      );
+    });
     setActiveTab(targetId);
   };
 
@@ -882,7 +1021,51 @@ export default function App() {
     if (activeTab===id) setActiveTab("global");
   };
 
-  const activeSubject = subjects.find(s=>s.id===activeTab);
+  const toggleRecursador = useCallback((subjectId, cuenta) => {
+    setSubjects(prev => prev.map(s => {
+      if (s.id !== subjectId) return s;
+      const current = new Set(s.recursadores || []);
+      if (current.has(cuenta)) current.delete(cuenta);
+      else current.add(cuenta);
+      return { ...s, recursadores: [...current] };
+    }));
+  }, []);
+
+  // Build "effective" subjects: parcial stats and final data are recomputed
+  // locally excluding recursadores. This makes toggling instantaneous and
+  // keeps the GlobalSummary in sync.
+  const effectiveSubjects = useMemo(() => subjects.map(s => {
+    const recursadoresSet = new Set(s.recursadores || []);
+    const parcialsEff = {};
+    const allCuentas = new Set();
+    for (const [n, p] of Object.entries(s.parcials || {})) {
+      const regulars  = p.students.filter(st => !recursadoresSet.has(st.cuenta));
+      const recursando = p.students.filter(st =>  recursadoresSet.has(st.cuenta));
+      parcialsEff[n] = {
+        ...p,
+        students: regulars,
+        recursando,
+        stats: calcStatsLocal(regulars, p.group_averages || null),
+      };
+      for (const st of p.students) allCuentas.add(st.cuenta);
+    }
+    // Final data computed only over regulars; track recursadores' final too.
+    const finalCore = calcFinalLocal(parcialsEff);
+
+    let recursandoFinal = [];
+    if (finalCore.hasFinalForAll) {
+      const recursadoresParcials = {};
+      for (const [n, p] of Object.entries(s.parcials || {})) {
+        recursadoresParcials[n] = { students: p.students.filter(st => recursadoresSet.has(st.cuenta)) };
+      }
+      const recCore = calcFinalLocal(recursadoresParcials);
+      recursandoFinal = recCore.finalStudents;
+    }
+    const finalData = { ...finalCore, recursandoFinal };
+    return { ...s, parcials: parcialsEff, finalData, allCuentas: [...allCuentas] };
+  }), [subjects]);
+
+  const activeSubject = effectiveSubjects.find(s=>s.id===activeTab);
 
   return (
     <div style={{ minHeight:"100vh", background:"#0a0f1e", color:"#e2e8f0", fontFamily:"'DM Sans',sans-serif" }}>
@@ -901,13 +1084,13 @@ export default function App() {
       </div>
 
       {/* Tab bar */}
-      {subjects.length > 0 && (
+      {effectiveSubjects.length > 0 && (
         <div style={{ borderBottom:"1px solid rgba(255,255,255,0.07)", background:"rgba(255,255,255,0.01)", padding:"0 48px", display:"flex", gap:4, overflowX:"auto" }}>
           <button onClick={()=>setActiveTab("global")} style={{ background:"none", border:"none", cursor:"pointer", padding:"14px 20px", color:activeTab==="global"?"#e2e8f0":"#475569", borderBottom:activeTab==="global"?"2px solid #6366f1":"2px solid transparent", fontFamily:"'DM Sans',sans-serif", fontWeight:700, fontSize:13, whiteSpace:"nowrap", display:"flex", alignItems:"center", gap:8 }}>
             🌐 Resumen Global
-            <span style={{ background:"rgba(99,102,241,0.2)", color:"#a5b4fc", borderRadius:99, padding:"2px 8px", fontSize:11, fontFamily:"'DM Mono',monospace" }}>{subjects.length}</span>
+            <span style={{ background:"rgba(99,102,241,0.2)", color:"#a5b4fc", borderRadius:99, padding:"2px 8px", fontSize:11, fontFamily:"'DM Mono',monospace" }}>{effectiveSubjects.length}</span>
           </button>
-          {subjects.map((m,i)=>{
+          {effectiveSubjects.map((m,i)=>{
             const color=TAB_COLORS[i%TAB_COLORS.length];
             const isActive=activeTab===m.id;
             const loadedCount=Object.keys(m.parcials||{}).length;
@@ -928,7 +1111,7 @@ export default function App() {
 
       {/* Content */}
       <div style={{ maxWidth:1280, margin:"0 auto", padding:"40px 48px" }}>
-        {subjects.length===0 && !loading && <UploadZone onFile={processFile} loading={loading} compact={false}/>}
+        {effectiveSubjects.length===0 && !loading && <UploadZone onFile={processFile} loading={loading} compact={false}/>}
 
         {loading && (
           <div style={{ textAlign:"center", padding:"80px 0" }}>
@@ -944,14 +1127,14 @@ export default function App() {
           </div>
         )}
 
-        {subjects.length>0 && activeTab==="global" && (
+        {effectiveSubjects.length>0 && activeTab==="global" && (
           <>
-            <GlobalSummary subjects={subjects}/>
+            <GlobalSummary subjects={effectiveSubjects}/>
             <div style={{ marginTop:28 }}><UploadZone onFile={processFile} loading={loading} compact={true}/></div>
           </>
         )}
 
-        {subjects.length>0 && activeSubject && (
+        {effectiveSubjects.length>0 && activeSubject && (
           <>
             <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:24 }}>
               <div>
@@ -959,11 +1142,19 @@ export default function App() {
                 <div style={{ color:"#475569", fontSize:13, marginTop:3 }}>
                   {Object.keys(activeSubject.parcials||{}).length} de 3 parciales cargados
                   {activeSubject.finalData?.hasFinalForAll && " · Promedio final disponible ✅"}
+                  {(activeSubject.recursadores?.length || 0) > 0 && (
+                    <span style={{ marginLeft:10, color:RECURSADOR_COLOR }}>
+                      · {activeSubject.recursadores.length} recursador(es)
+                    </span>
+                  )}
                 </div>
               </div>
               <UploadZone onFile={processFile} loading={loading} compact={true}/>
             </div>
-            <SubjectDashboard subject={activeSubject}/>
+            <SubjectDashboard
+              subject={activeSubject}
+              onToggleRecursador={(cuenta) => toggleRecursador(activeSubject.id, cuenta)}
+            />
           </>
         )}
       </div>
